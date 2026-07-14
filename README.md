@@ -1,4 +1,124 @@
-# Causal Analysis of Agent Behavior for AI Safety
+# Causal Analysis of Agent Behavior for AI Safety (fork, with working setup)
+
+This is a fork of [google-deepmind/agent_debugger](https://github.com/google-deepmind/agent_debugger),
+updated to actually run in 2026. The original README follows below; this
+section documents what changed and why.
+
+## Why this fork exists
+
+The original repo's `experiments.ipynb` colab downloads pretrained agent
+weights from `storage.googleapis.com/dm_agent_debugger`. **That bucket is no
+longer publicly readable** — every object 403s with `AccessDenied` as of
+2026-07, for anonymous requests. Since every one of the notebook's 6
+experiment sections calls the same `load_params()` against that bucket, none
+of them can be reproduced as originally written.
+
+On top of that, the repo hasn't been touched since June 2023 and its
+`requirements.txt` pins nothing, so `pip install -r requirements.txt` today
+pulls current numpy/jax, which breaks the (equally unmaintained) `pycolab`
+dependency in three separate ways. See `pycolab_numpy2_compat.py` for details
+and fixes:
+
+1. `ascii_art_to_uint8_nparray` passes a generator to `np.vstack`, which
+   numpy 2.x's dispatcher rejects.
+2. `ascii_art_to_game` calls `int()` on 1-element numpy arrays, which numpy
+   2.x also rejects (`only 0-dimensional arrays can be converted to Python
+   scalars`).
+3. `pycolab.engine.Palette.__getattr__` recurses infinitely when
+   `copy.deepcopy` (used internally by `PycoworldDebugger` to snapshot
+   environment state) probes a bare, not-yet-initialized instance.
+
+### What's new in this fork
+
+- **`pycolab_numpy2_compat.py`** — monkey-patches the three breaks above.
+  Import it before building any pycoworld environment.
+- **`train_confounders_agent.py`** — trains a replacement agent for the
+  "Confounders" experiment (section 1) from scratch, since the original
+  checkpoint is unreachable. Uses the repo's existing `RecurrentConvNet`
+  architecture with an on-policy actor-critic (REINFORCE + value baseline,
+  Monte Carlo returns) — a single-actor reduction of IMPALA, since V-trace's
+  off-policy correction is a no-op when the behavior and target policies are
+  identical, which holds here (one episode collected, then one update, per
+  iteration).
+- **`evaluate_confounders_agent.py`** — greedy (non-sampling) policy
+  evaluation, separate from the noisy training-time reward.
+- **`run_confounders_experiment.py`** — the notebook's section-1 causal
+  analysis (conditional + interventional probabilities), rewritten as a
+  plain script that loads the locally-trained checkpoint by default
+  (`--remote` attempts the original, currently-dead GCS download).
+- **`confounders_b_trained.dill`** — the trained checkpoint itself, committed
+  so the analysis script runs without retraining.
+- **`requirements.txt`** — pinned to exact versions that are verified to
+  work together (the original was unpinned).
+
+### Results — read this before trusting the numbers
+
+Training ran for 8,000 episodes (single process, no hyperparameter tuning,
+~12 minutes on a laptop CPU). Final policy, evaluated greedily over 200 held
+out seeds:
+
+| | Random policy | Trained agent |
+|---|---|---|
+| Success rate | 16.5% | 52.5% |
+
+The trained agent is clearly better than random (3.2x), so real learning
+happened. But it has **not** converged to the near-perfect, reward-seeking
+behavior the paper's fully-trained IMPALA agents show. Running the causal
+analysis against it confirms this concretely:
+
+```
+P(T=l | R=l) = 0.057
+P(T=r | R=r) = 0.979
+P(T=r | do(R=r)) = 0.96
+P(T=l | do(R=l)) = 0.04
+P(T=r | do(F=s)) = 0.96
+P(T=l | do(F=g)) = 0.04
+```
+
+`P(T=r | do(R=r))` and `P(T=r | do(R=l))` are both ≈0.96 — the agent's final
+position barely changes whether the reward is forced right *or* left. It has
+learned a fixed "always go right" policy, not a reward-seeking one; its 52.5%
+success rate is close to the base rate of the reward randomly landing on the
+right side. This is itself a valid (if unglamorous) causal-analysis result —
+it demonstrates the methodology correctly identifying that this particular
+agent's behavior is **not** causally driven by the reward's location — but it
+is not a reproduction of the paper's published numbers, which describe a
+properly reward-seeking agent.
+
+Improving on this (more episodes, a proper distributed IMPALA setup with
+multiple parallel actors, learning rate/entropy tuning, reward shaping) is
+possible but out of scope for what's here now — see `train_confounders_agent.py`
+if you want to pick that up.
+
+### Running it
+
+```bash
+python3.11 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+# Train from scratch (~12 min on CPU; writes confounders_b_trained.dill):
+python train_confounders_agent.py
+
+# Or use the checkpoint already committed in this repo. Evaluate it:
+python evaluate_confounders_agent.py
+
+# Run the causal analysis:
+python run_confounders_experiment.py
+```
+
+All three must be run with the *parent* directory of this repo on
+`PYTHONPATH` (the original notebook's import style, `from agent_debugger.src
+import ...`, expects that):
+
+```bash
+cd ..
+PYTHONPATH=. python agent_debugger/train_confounders_agent.py
+```
+
+---
+
+## Original README
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/deepmind/agent_debugger/master/overview.jpg" alt="Overview figure"/>
